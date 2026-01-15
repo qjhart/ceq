@@ -1,0 +1,535 @@
+* Initialize Database
+#+PROPERTY: header-args:sql :engine postgresql :cmdline "service=ceq" :tangle yes
+
+** PostgresSQL Extensions
+
+Postgis is used if we want to use GIS functions, eg. to join on bounding boxes.
+This example came from [[file:~/quinn.library.ucdavis.edu/eto-zone-maps/docker/db/initdb.d/01_initdb.org::*Initialize Database][Initialize Database]] in the eto-zone-maps project.
+
+#+BEGIN_SRC sql
+CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA public;
+COMMENT ON EXTENSION postgis IS 'Postgis Geographic Package';
+#+END_SRC
+
+#+RESULTS:
+| CREATE EXTENSION |
+|------------------|
+| COMMENT          |
+
+
+Right now we aren't using the plv8 extensions, but we will if we want to
+compare to a potential typescript implementation.
+
+# #+BEGIN_SRC sql
+# CREATE EXTENSION IF NOT EXISTS plv8;
+# COMMENT ON EXTENSION plv8 IS 'Postgres Javascript (v8)';
+# #+END_SRC
+
+
+ #+BEGIN_SRC sql
+ drop schema if exists ceq cascade;
+ create schema ceq;
+ #+END_SRC
+
+ #+RESULTS:
+ | DROP SCHEMA   |
+ |---------------|
+ | CREATE SCHEMA |
+
+* The CEQ Domain
+
+We will create a new domain, ~ceq~ that will allow us to get all the
+information that we need from a ceq.  This will allow us to really use the
+notation to it's full extent.  There are a large number of functions we need to
+create however; isvalid, cannon, b4,split, center, bbox, xy, zoom, exp, area, length.
+And creation functions; fromXY,fromCenter,fromBBox,fromXYkm. The from commands
+will have a maximum allowable zoom_level.
+
+** parse
+
+If we can parse the ceq, and extract the prefix and convert to b4 str, then the
+CEQ is valid.
+
+#+begin_src sql
+    CREATE OR REPLACE FUNCTION ceq.parse(ceq TEXT)
+    RETURNS TABLE(prefix CHAR(1),b4 TEXT) AS $$
+    DECLARE
+        prefix_char CHAR(1);
+        hex_part TEXT;
+        b4 TEXT := '';
+        i INTEGER;
+        hex_i INTEGER;
+    BEGIN
+        -- 1. Handle Special Case: Origin
+      IF ceq = '7' THEN
+        RETURN QUERY SELECT ceq::char(1),b4;
+        RETURN;
+      END IF;
+
+      -- 2. Parse Prefix and Hex
+      prefix_char := substring(ceq FROM 1 FOR 1);
+      if prefix_char not in ('0','1','2','3') THEN
+        RAISE EXCEPTION 'Invalid CEQ: % (invalid prefix)', ceq;
+      END IF;
+
+      hex_part := substring(ceq FROM 2);
+
+      -- 3. Convert Hex back to Base-4 string
+      -- Logic: Each hex digit is 2 base-4 digits (unless there is a '.' leftover)
+      FOR i IN 1..length(hex_part) LOOP
+        IF substring(hex_part FROM i FOR 1) = '.' THEN
+          -- Handle leftover base-4 digit after the dot
+          b4 := b4 || substring(hex_part FROM i + 1 FOR length(hex_part));
+    	-- verify b4 contains only digits 0-3
+    	IF b4 ~ '[^0-3]' THEN
+    	  RAISE EXCEPTION 'Invalid CEQ: % (invalid base-4 digit)', ceq;
+          END IF;
+          EXIT;
+        END IF;
+        --        RAISE NOTICE 'hex_part % substring FROM % = %',hex_part,i,substring(hex_part FROM i FOR 1);
+        hex_i := ('x' || substring(hex_part FROM i FOR 1))::bit(4)::integer;
+        -- Interleave back: hex char '6' (bit 0110) -> b4 digits '1' and '2'
+        b4 := b4 || (hex_i >> 2)::text || (hex_i & 3)::text;
+      END LOOP;
+
+      RETURN query select prefix_char, b4;
+    END;
+  $$ LANGUAGE plpgsql IMMUTABLE;
+  #+end_src
+
+  #+RESULTS:
+  | CREATE FUNCTION |
+  |-----------------|
+
+** CEQ domain
+
+Now, if we can parse it, then it's a valid CEQ.  And we can define that type.
+
+#+begin_src sql
+    CREATE OR REPLACE FUNCTION ceq.is_valid(val TEXT)
+      RETURNS BOOLEAN AS $$
+    BEGIN
+      -- If ceq.parse returns then val is valid.
+      -- If it throws an exception, the domain check fails.
+      PERFORM ceq.parse(val);
+      RETURN TRUE;
+    EXCEPTION WHEN OTHERS THEN
+    	    RETURN FALSE;
+    END;
+    $$ LANGUAGE plpgsql IMMUTABLE;
+
+    -- Create the domain
+    CREATE DOMAIN ceq AS TEXT
+    CHECK (ceq.is_valid(VALUE));
+#+end_src
+
+#+RESULTS:
+| CREATE FUNCTION |
+|-----------------|
+| CREATE DOMAIN   |
+
+
+
+#+begin_src sql
+    CREATE OR REPLACE FUNCTION ceq.prefix(c ceq)
+    RETURNS TEXT AS $$
+    BEGIN
+  RETURN (ceq.parse(c)).prefix;
+    END;
+    $$ LANGUAGE plpgsql IMMUTABLE;
+#+end_src
+
+#+RESULTS:
+| CREATE FUNCTION |
+|-----------------|
+
+#+begin_src sql
+    CREATE OR REPLACE FUNCTION ceq.b4(c ceq)
+    RETURNS TEXT AS $$
+    BEGIN
+  RETURN (ceq.parse(c)).b4;
+    END;
+    $$ LANGUAGE plpgsql IMMUTABLE;
+#+end_src
+
+#+RESULTS:
+| CREATE FUNCTION |
+|-----------------|
+
+#+begin_src sql
+  CREATE OR REPLACE FUNCTION ceq.asb4(c ceq)
+    RETURNS CEQ AS $$
+  DECLARE
+    prefix CHAR(1);
+    b4 TEXT;
+  BEGIN
+    select * into prefix,b4 FROM ceq.parse(c);
+    if b4 = '' then
+      b4 := prefix;
+    else
+      b4 := prefix || '.' || b4;
+    end if;
+    RETURN b4;
+  END;
+  $$ LANGUAGE plpgsql IMMUTABLE;
+#+end_src
+
+#+begin_src sql
+  CREATE OR REPLACE FUNCTION ceq.cannon(c ceq)
+    RETURNS CEQ AS $$
+  DECLARE
+    prefix CHAR(1);
+    b4 TEXT;
+    i INTEGER;
+    h INTEGER;
+    l INTEGER;
+    cannonical TEXT := '';
+  BEGIN
+    select * into prefix, b4 FROM ceq.parse(c);
+    if (b4 = '') then
+      return prefix;
+    end if;
+    i:=1;
+    WHILE i < length(b4) LOOP
+      RAISE NOTICE 'i = %',i;
+      h := substring(b4 FROM i FOR 1)::INTEGER;
+      l := substring(b4 FROM i + 1 FOR 1)::INTEGER;
+      RAISE NOTICE '%,% = %',h,l,cannonical;
+
+      cannonical := cannonical || to_hex((h << 2) | l);
+      i := i + 2;
+    END LOOP;
+
+    -- Append leftover digit with a dot separator
+    IF i = length(b4) THEN
+      cannonical := cannonical || '.' || substring(b4 FROM i FOR 1);
+    END IF;
+    cannonical := prefix || cannonical;
+  RAISE NOTICE 'cannon %',cannonical;
+    RETURN cannonical;
+  END;
+  $$ LANGUAGE plpgsql IMMUTABLE;
+#+end_src
+
+#+RESULTS:
+| CREATE FUNCTION |
+|-----------------|
+
+#+begin_src sql
+  CREATE OR REPLACE FUNCTION ceq.isb4(c ceq)
+    RETURNS BOOLEAN AS $$
+  BEGIN
+    if (c = ceq.asB4(c)) THEN
+      RETURN TRUE;
+    ELSE
+      RETURN FALSE;
+    END IF;
+  END;
+  $$ LANGUAGE plpgsql IMMUTABLE;
+#+end_src
+
+#+RESULTS:
+| CREATE FUNCTION |
+|-----------------|
+
+
+#+begin_src sql
+    CREATE OR REPLACE FUNCTION ceq.expand(ceq CEQ)
+    RETURNS TABLE(cannonical TEXT,b4 TEXT,center GEOMETRY) AS $$
+    DECLARE
+        prefix_char CHAR(1);
+        hex_part TEXT;
+        b4 TEXT := '';
+        cannonical TEXT := '';
+        h INTEGER;
+        l INTEGER;
+        i INTEGER;
+        h_val INTEGER;
+        quad_digit INTEGER;
+        cx FLOAT8 := 0;
+        cy FLOAT8 := 0;
+        current_side FLOAT8 := 2048.0; -- Root side at i=0
+        n_max INTEGER := 11;
+        current_n INTEGER := 11;
+    BEGIN
+      select into prefix_char, b4 FROM ceq.parse(ceq);
+RAISE NOTICE '% %',prefix_char, b4;
+        i:=1;
+        WHILE i < length(b4) LOOP
+  RAISE NOTICE 'i = %',i;
+            h := substring(b4 FROM i FOR 1)::INTEGER;
+            l := substring(b4 FROM i + 1 FOR 1)::INTEGER;
+  RAISE NOTICE '%,% = %',h,l,cannonical;
+
+            cannonical := cannonical || to_hex((h << 2) | l);
+            i := i + 2;
+        END LOOP;
+
+        -- Append leftover digit with a dot separator
+        IF i = length(b4) THEN
+            cannonical := cannonical || '.' || substring(b4 FROM i FOR 1);
+        END IF;
+        cannonical := prefix_char || cannonical;
+
+        -- 4. Reconstruct center by following the quadrant path
+        -- Root at i=0 is side 2048, centered at 0,0. First split makes children at power 10.
+        FOR i IN 1..length(b4) LOOP
+            quad_digit := substring(b4 FROM i FOR 1)::INTEGER;
+            current_n := current_n - 1;
+            current_side := pow(2, current_n);
+
+            -- Adjust center based on quadrant (b4 digits 0-3 map to quadrants)
+            -- bit 1 is y-offset, bit 0 is x-offset
+            IF (quad_digit & 1) = 1 THEN cx := cx + (current_side / 2.0); ELSE cx := cx - (current_side / 2.0); END IF;
+            IF (quad_digit & 2) = 2 THEN cy := cy + (current_side / 2.0); ELSE cy := cy - (current_side / 2.0); END IF;
+        END LOOP;
+
+        -- 5. Apply Sign Prefix (0-3) to final coordinates
+        IF prefix_char = '2' OR prefix_char = '3' THEN cx := -ABS(cx); ELSE cx := ABS(cx); END IF;
+        IF prefix_char = '1' OR prefix_char = '3' THEN cy := -ABS(cy); ELSE cy := ABS(cy); END IF;
+
+        b4 := prefix_char || '.' || b4;
+
+        RETURN query select cannonical, b4, st_setsrid(ST_POINT(cx*1000,cy*1000),3310);
+    END;
+    $$ LANGUAGE plpgsql IMMUTABLE;
+  #+end_src
+
+#+RESULTS:
+| CREATE FUNCTION |
+|-----------------|
+
+This is a version that can handle any resoltion, but I used a cheaper method for
+now
+
+#+begin_src sql :tangle no
+  CREATE OR REPLACE FUNCTION ceq.factor_odd_part(val DOUBLE PRECISION)
+RETURNS TABLE(x DOUBLE PRECISION, i INTEGER, n BIGINT) AS $$
+DECLARE
+    final_i INTEGER;
+    final_odd_part DOUBLE PRECISION;
+BEGIN
+    -- Guard 1: Fail if input is zero
+    IF val = 0 THEN
+        RAISE EXCEPTION 'Invalid input: 0 cannot be factored into (2n+1)*2^i';
+    END IF;
+
+    -- Decompose to find the odd part and exponent i
+    WITH RECURSIVE decompose AS (
+        SELECT val AS odd_part, 0 AS current_i
+        UNION ALL
+        SELECT
+            CASE
+                WHEN odd_part <> floor(odd_part) THEN odd_part * 2
+                ELSE odd_part / 2
+            END,
+            CASE
+                WHEN odd_part <> floor(odd_part) THEN current_i - 1
+                ELSE current_i + 1
+            END
+        FROM decompose
+        WHERE odd_part <> floor(odd_part) OR (odd_part::BIGINT % 2 = 0)
+    )
+    SELECT current_i, odd_part INTO final_i, final_odd_part
+    FROM decompose
+    WHERE odd_part = floor(odd_part) AND (odd_part::BIGINT % 2 <> 0)
+    LIMIT 1;
+
+    -- Guard 2: Fail if i is out of the specified range (-6 to 11)
+    IF final_i > 11 OR final_i < -6 THEN
+        RAISE EXCEPTION 'Exponent i (%) is out of allowed range [-6, 11]', final_i;
+    END IF;
+
+    -- Return the successful results
+    RETURN QUERY SELECT val, final_i, (final_odd_part::BIGINT - 1) / 2;
+END;
+$$ LANGUAGE plpgsql;
+#+end_src
+
+Zoom Level works from the top to the bottom.  The size of a pixel is
+2^(10-zoom_level), so at zoom level 0, the size is 1024 km, this is the only extent
+where the CEQ are valid. You can set the max_allowed_zoom in this function.  By
+default, we use a max_allowed_zoom=14. The resolution of this is then
+2^(10-14)=2^(-3)=0.125.  This is arbitraily choosen as the last resolution that
+is an integer value in meters, and on the order of a hectare or so.  The current
+CIMIS program only uses pixels up to zoom_level=11 (500m).
+
+#+begin_src sql
+      CREATE OR REPLACE FUNCTION ceq.center2ceq(p GEOMETRY,max_allowed_zoom integer default 15)
+    RETURNS TABLE(ceq TEXT, center GEOMETRY, bbox BOX2D, zoom_level INTEGER) AS $$
+    DECLARE
+        cx FLOAT8; cy FLOAT8;
+        prefix INTEGER := 0;
+        res INTEGER := 10-max_allowed_zoom;
+        zoom_level INTEGER = max_allowed_zoom;
+        i_x BIGINT; i_y BIGINT;
+        b4_str TEXT := '';
+        half_box FLOAT8;
+    BEGIN
+        -- 1. Validation
+        IF ST_GeometryType(p) != 'ST_Point' THEN
+            RAISE EXCEPTION 'Invalid Geometry: Expected ST_Point, received %', ST_GeometryType(p);
+        END IF;
+        IF ST_SRID(p) != 3310 AND ST_SRID(p) != 0 THEN
+            RAISE EXCEPTION 'Invalid SRID: % is not supported. Use EPSG:3310.', ST_SRID(p);
+        END IF;
+
+
+            -- 3. Bounds Check in CEQ space
+      cx := ABS(ST_X(p)/1000);
+      cy := ABS(ST_Y(p)/1000);
+        IF cx > 1024 OR cy > 1024 THEN
+          RAISE EXCEPTION '(%,%) not center (out of range)',ST_X(p),ST_Y(p);
+        END IF;
+
+        -- 2. Special Case: Origin (Root Level)
+        IF cx = 0 AND cy = 0 THEN
+            RETURN QUERY SELECT
+                '7'::text,
+                ST_SetSRID(p, 3310),
+                ST_SetSRID(ST_MakeEnvelope(-1024, -1024, 1024, 1024, 3310), 3310)::box2d,
+                -1; -- 2^(10-(-1)11 = 2024
+            RETURN;
+        END IF;
+
+      -- convert to integers version of minimum resolution
+      cx := cx/2^(res);
+      cy := cy/2^(res);
+      i_x := FLOOR(cx)::bigint;
+      i_y := FLOOR(cy)::bigint;
+
+      if cx != i_x OR cy != i_y THEN
+          RAISE EXCEPTION '(%,%) not center (no valid zoom_level)',ST_X(p),ST_Y(p);
+      END IF;
+
+        -- 5. Find centerpoint resolution (odd values) x=(2n+1)2^res
+        WHILE (i_x & 1) = 0 AND (i_y & 1) = 0 LOOP
+            i_x := i_x >> 1;
+            i_y := i_y >> 1;
+          res := res + 1;
+  	zoom_level := zoom_level - 1;
+--  RAISE NOTICE '(i_x,_iy),(%,%) zoom_level=% res=%',i_x,i_y,zoom_level,res;
+        END LOOP;
+
+        IF (i_x & 1 = 0) OR (i_y & 1) = 0 THEN
+          RAISE EXCEPTION '(%,%) not center for zoom_level,%',ST_X(p),ST_Y(p),zoom_level;
+        END IF;
+
+  res:=res+1;
+  zoom_level:= zoom_level-1;
+ --           i_x := i_x >> 1;
+ --           i_y := i_y >> 1;
+--  RAISE NOTICE '(cx,cy),(%,%)(ix,iy)(%,%) zoom_level=% res=%',cx,cy,i_x,i_y,zoom_level,res;
+
+        -- 6. Interleave bits for CEQ string
+        FOR n IN REVERSE zoom_level .. 1 LOOP
+            b4_str := b4_str || (((i_y >> n) & 1) << 1 | ((i_x >> n) & 1))::text;
+        END LOOP;
+
+--  RAISE NOTICE '(cx,cy),(%,%) b4_str=%',cx,cy,b4_str;
+
+        -- 7. Calculate Results
+    IF ST_X(p) < 0 THEN prefix := prefix | 2; END IF;
+    IF ST_Y(p) < 0 THEN prefix := prefix | 1; END IF;
+
+        half_box := pow(2, res-1)*1000;
+        ceq := prefix::text || ceq.b4_to_hex(b4_str);
+
+        bbox := ST_SetSRID(ST_MakeEnvelope(
+            st_x(p) - half_box , st_y(p) - half_box ,
+            st_x(p) + half_box , st_y(p) + half_box ,
+            3310
+        ), 3310)::box2d;
+
+        RETURN QUERY SELECT ceq, ST_SetSRID(p, 3310), bbox, zoom_level;
+    END;
+    $$ LANGUAGE plpgsql IMMUTABLE;
+  #+end_src
+
+  #+RESULTS:
+  | CREATE FUNCTION |
+  |-----------------|
+
+#+begin_src sql
+CREATE OR REPLACE FUNCTION ceq.bbox2ceq(input_val anyelement)
+RETURNS TABLE(ceq TEXT, center GEOMETRY, bbox BOX2D, zoom_level INTEGER) AS $$
+DECLARE
+    center_pt GEOMETRY;
+    res RECORD;
+BEGIN
+    IF pg_typeof(input_val) != 'box2d'::regtype THEN
+        RAISE EXCEPTION 'Invalid Type: Expected box2d, received %', pg_typeof(input_val);
+    END IF;
+
+    center_pt := ST_SetSRID(ST_Point(
+        (ST_XMax(input_val) + ST_XMin(input_val)) / 2.0,
+        (ST_YMax(input_val) + ST_YMin(input_val)) / 2.0
+    ), 3310);
+
+    -- Strict check for squareness / srid
+    IF (ST_XMax(input_val) - ST_XMin(input_val)) != (ST_YMax(input_val) - ST_YMin(input_val)) THEN
+        RAISE EXCEPTION 'Provided box is not square.';
+    END IF;
+    IF ST_SRID(p) != 3310 AND ST_SRID(p) != 0 THEN
+        RAISE EXCEPTION 'Invalid SRID: % is not supported. Use EPSG:3310.', ST_SRID(p);
+    END IF;
+
+    SELECT * INTO res FROM center2ceq(center_pt);
+
+    -- Strict alignment check
+    IF res.bbox != input_val THEN
+        RAISE EXCEPTION 'Alignment Error: Box does not match hierarchical grid at 2^%', res.zoom_level;
+    END IF;
+
+    RETURN QUERY SELECT res.ceq, res.center, res.bbox, res.zoom_level;
+END;
+$$ LANGUAGE plpgsql IMMUTABLE;
+#+end_src
+
+#+RESULTS:
+| CREATE FUNCTION |
+|-----------------|
+
+
+#+begin_src sql
+  -- Create an empty table with your attributes
+  CREATE TABLE IF NOT EXISTS ceq.ceq (
+  ceq text primary key,
+  zoom_level integer,
+  ca_fraction float
+  );
+
+  -- Use AddGeometryColumn to create a strict 3310 column
+  -- Syntax: AddGeometryColumn(table_name, column_name, srid, type, dimension)
+  SELECT AddGeometryColumn('ceq','ceq', 'bbox', 3310, 'POLYGON', 2);
+  -- Use AddGeometryColumn to create a strict 3310 column
+  -- Syntax: AddGeometryColumn(table_name, column_name, srid, type, dimension)
+  SELECT AddGeometryColumn('ceq','ceq', 'center', 3310, 'POINT', 2);
+
+#+end_src
+
+#+RESULTS:
+| CREATE TABLE                               |
+|--------------------------------------------|
+| addgeometrycolumn                          |
+| ceq.ceq.bbox SRID:3310 TYPE:POLYGON DIMS:2 |
+| addgeometrycolumn                          |
+| ceq.ceq.center SRID:3310 TYPE:POINT DIMS:2 |
+
+And now intersect the lower zoom levels with CA
+#+begin_src sql
+  INSERT INTO ceq.ceq (ceq,zoom_level,center,bbox,ca_fraction)
+  with size as (select generate_series(10,4,-1) as sz),
+  i as (select sz,generate_series(1,(2^(10-sz))::integer) as i,generate_series(1,(2^(10-sz))::integer) as j from size),
+  b as (select sz,i,(i-1)*2^sz as min,i*2^sz as max,i*2^(sz)-2^(sz-1) as center from i),
+  q(quad,x,y) as (values (0,1,1),(1,1,-1),(2,-1,1),(3,-1,-1)),
+  c as (select i.sz,2^i.sz,quad,i.min*x xmin,j.min*y ymin,i.max*x xmax,j.max*y ymax,i.center*x as x,j.center*y as y from b as i, b as j,q where i.sz=j.sz
+  order by quad,sz desc,xmin,ymin),
+  ans as (select c.quad,c.sz,c.x,c.y,(ceq.center2ceq(st_makepoint(x*1000,y*1000))).* from c),
+  ca as (select st_coverageunion(geom) as geom from ceq.county)
+    select ceq,zoom_level,center,bbox,st_area(st_intersection(ans.bbox,ca.geom))/st_area(ans.bbox) as fraction_covered from ans,ca where st_intersects(ans.bbox,ca.geom)
+#+end_src
+
+#+RESULTS:
+| INSERT 0 2446 |
+|---------------|

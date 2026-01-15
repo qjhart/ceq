@@ -22,26 +22,17 @@
     "url": "https://github.com/qjhart/ceq/issues"
   },
   "homepage": "https://github.com/qjhart/ceq#readme",
-  "jest": {
-    "transform": {
-      ".(ts|tsx)": "ts-jest"
-    },
-    "testRegex": "(/__tests__/.*|\\.(test|spec))\\.(ts|tsx|js)$",
-    "moduleFileExtensions": [
-      "ts",
-      "tsx",
-      "js"
-    ]
-  },
   "dependencies": {
     "proj4": "^2.5.0"
   },
   "devDependencies": {
+    "@types/jest": "^29.5.14",
+    "jest": "^29.7.0",
+    "ts-jest": "^29.4.4",
+    "typescript": "^5.9.2"
+  },
+  "devDependencies-": {
     "@types/google-apps-script": "^1.0.10",
-    "@types/jest": "^25.1.2",
-    "@types/lodash": "^4.14.149",
-    "jest": "^25.1.0",
-    "ts-jest": "^25.2.0",
-    "typescript": "^3.7.5"
+    "@types/lodash": "^4.14.149"
   }
 }

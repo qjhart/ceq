@@ -1,0 +1,81 @@
+* Running as a test
+
+https://github.com/docker-library/docs/tree/master/postgres gives some nice
+examples
+
+#+begin_src bash
+  docker run --name ceq -e POSTGRES_PASSWORD=ceq -d postgres
+  docker network create ceqnet
+  docker network connect ceqnet ceq
+  docker run -it --rm --network ceqnet postgres psql -h ceq -U postgres
+#+end_src
+
+
+* Adding in California
+
+I want to limit the number of quads to include based on whether they are in
+California or not. So, I need a good California layer.
+
+This needs to be added to the dockerfile so that we can replicate without our
+personal ogr commands.
+
+** Adding in the counties
+
+Get the counties from
+https://gis.data.ca.gov/datasets/California::california-county-boundaries-and-identifiers/about
+
+Import with:
+#+begin_src bash
+ogr2ogr -f "PostgreSQL" PG:"service=ceq" California_County_Boundaries_and_Identifiers_Blue_Version_view_-58179339200714486.geojson \
+-s_srs EPSG:4326 -t_srs EPSG:3310 -overwrite -progress --config PG_USE_COPY YES -nln ceq.input_cty
+#+end_src
+
+#+RESULTS:
+: 0...10...20...30...40...50...60...70...80...90...100 - done.
+
+** Compare Polygon Coverage to topology
+
+This dataset isn't actually a coverage, it was one small issue
+
+#+begin_src sql :engine postgresql :cmdline "service=ceq"
+    with a as (select ogc_fid,st_coverageInvalidEdges(wkb_geometry) over () as invalid_line from ceq.input_cty),
+    b as (select ogc_fid,st_astext(invalid_line) as line from a where invalid_line is not null)
+    select ogc_fid,cdtfa_county,line from ceq.input_cty join b using(ogc_fid);
+#+end_src
+
+#+RESULTS:
+| ogc_fid | cdtfa_county       | line                                                                                                                                |
+|---------+--------------------+-------------------------------------------------------------------------------------------------------------------------------------|
+|      43 | Santa Clara County | LINESTRING(-161102.98735466314 -103136.4426324293,-161102.98730462222 -103136.43823242374,-161102.97610463915 -103136.29273241479)  |
+|      44 | Santa Cruz County  | LINESTRING(-161102.97610463915 -103136.29273241479,-161102.98730467388 -103136.43968241895,-161102.98740460043 -103136.44413243188) |
+
+#+begin_src sql :engine postgresql :cmdline "service=ceq"
+    -- Create an empty table with your attributes
+  CREATE TABLE IF NOT EXISTS ceq.county (
+  code varchar(6) primary key,
+  abbr varchar(4),
+  name text
+  );
+
+  -- Use AddGeometryColumn to create a strict 3310 column
+  -- Syntax: AddGeometryColumn(table_name, column_name, srid, type, dimension)
+  SELECT AddGeometryColumn('ceq','county', 'geom', 3310, 'MULTIPOLYGON', 2);
+
+  insert into ceq.county(code,abbr,name,geom)
+  select census_geoid,cdt_county_abbr,cdt_name_short,st_coverageclean(wkb_geometry) over () as geom from ceq.input_cty
+#+end_src
+
+#+RESULTS:
+| CREATE TABLE                                       |
+|----------------------------------------------------|
+| addgeometrycolumn                                  |
+| ceq.county.geom SRID:3310 TYPE:MULTIPOLYGON DIMS:2 |
+| INSERT 0 58                                        |
+
+
+#+begin_src sql :engine postgresql :cmdline "service=ceq"
+    drop table ceq.input_cty;
+#+end_src
+
+#+RESULTS:
+|---|

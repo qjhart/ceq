@@ -8,7 +8,7 @@ proj4.defs([
     ]
   ]);
 
-var CEQ=require('./CEQ.js');
+import * as CEQ from './src/CEQ';
 
 let q={
   F:{center:[512000,1025000] },
